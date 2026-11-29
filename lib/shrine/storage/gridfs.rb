@@ -72,24 +72,34 @@ class Shrine
       private
 
       def create(io, id, shrine_metadata: {})
-        file = create_file(id, shrine_metadata: shrine_metadata)
+        filename = shrine_metadata["filename"] || id
+        options = {
+          content_type: shrine_metadata["mime_type"] || "application/octet-stream",
+          metadata:     shrine_metadata,
+          chunk_size:   chunk_size,
+        }
 
-        until io.eof?
-          chunk = io.read([@batch_size, chunk_size].max, buffer ||= "")
-          grid_chunks = Mongo::Grid::File::Chunk.split(chunk, file.info, offset ||= 0)
+        stream = bucket.open_upload_stream(filename, options)
 
-          chunks_collection.insert_many(grid_chunks)
+        # write in batches to avoid loading the whole file into memory; each
+        # batch must be a multiple of chunk size so that only the last chunk
+        # is allowed to be smaller
+        batch_size = (@batch_size.to_f / chunk_size).ceil * chunk_size
 
-          offset += grid_chunks.count
-          grid_chunks.each { |grid_chunk| grid_chunk.data.data.clear } # deallocate strings
-          chunk.clear # deallocate string
+        begin
+          until io.eof?
+            batch = io.read(batch_size, buffer ||= String.new)
+            stream.write(batch)
+            batch.clear # deallocate string
+          end
+        rescue
+          stream.abort
+          raise
         end
 
-        files_collection.find(_id: file.id).update_one("$set" => {
-          length:     io.size,
-          uploadDate: Time.now.utc,
-          md5:        file.info.md5.hexdigest,
-        })
+        stream.close
+
+        id.replace(stream.file_id.to_s + File.extname(id))
       end
 
       def copy(io, id, shrine_metadata: {})
@@ -123,22 +133,6 @@ class Shrine
 
       def copyable?(io, id)
         io.is_a?(UploadedFile) && io.storage.is_a?(Storage::Gridfs)
-      end
-
-      def create_file(id, shrine_metadata: {})
-        file = Mongo::Grid::File.new("",
-          filename:     shrine_metadata["filename"] || id,
-          content_type: shrine_metadata["mime_type"] || "application/octet-stream",
-          metadata:     shrine_metadata,
-          chunk_size:   chunk_size,
-        )
-
-        bucket.insert_one(file)
-
-        id.replace(file.id.to_s + File.extname(id))
-        file.info.document[:md5] = Digest::MD5.new
-
-        file
       end
 
       def bson_id(id)
