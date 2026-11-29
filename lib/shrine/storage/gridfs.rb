@@ -79,9 +79,27 @@ class Shrine
           chunk_size:   chunk_size,
         }
 
-        file_id = bucket.upload_from_stream(filename, io, options)
+        stream = bucket.open_upload_stream(filename, options)
 
-        id.replace(file_id.to_s + File.extname(id))
+        # write in batches to avoid loading the whole file into memory; each
+        # batch must be a multiple of chunk size so that only the last chunk
+        # is allowed to be smaller
+        batch_size = (@batch_size.to_f / chunk_size).ceil * chunk_size
+
+        begin
+          until io.eof?
+            batch = io.read(batch_size, buffer ||= String.new)
+            stream.write(batch)
+            batch.clear # deallocate string
+          end
+        rescue
+          stream.abort
+          raise
+        end
+
+        stream.close
+
+        id.replace(stream.file_id.to_s + File.extname(id))
       end
 
       def copy(io, id, shrine_metadata: {})
